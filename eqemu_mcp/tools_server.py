@@ -1,28 +1,14 @@
 """Tools for inspecting and managing the EQEmu server environment."""
 
 import json
-import os
-import subprocess
+from pathlib import Path
 
 from mcp.server import MCPServer
 
 from .annotations import IDEMPOTENT_WRITE
 from .config import MAX_RESULTS, SERVER_PATH
-from .helpers import resolve_server, safe_read
-
-
-def _docker_exec(container: str, cmd: str, timeout: int = 15) -> str:
-    try:
-        result = subprocess.run(
-            ["docker", "exec", container, "bash", "-c", cmd],
-            capture_output=True, timeout=timeout,
-            encoding="utf-8", errors="replace",
-        )
-        return result.stdout.strip() or result.stderr.strip()
-    except FileNotFoundError:
-        return "Error: docker not available."
-    except subprocess.TimeoutExpired:
-        return "Error: command timed out."
+from .helpers import resolve_server, resolve_under, safe_read
+from .secret_files import REDACTED, REFUSED, holds_secrets, is_secret_key, scrub, secret_name
 
 
 def register(mcp: MCPServer) -> None:
@@ -35,11 +21,9 @@ def register(mcp: MCPServer) -> None:
             directory: Relative path, e.g. 'plugins', 'lua_modules', 'logs'.
         """
         target = resolve_server(directory) if directory else SERVER_PATH
-        if target.is_symlink() and not target.resolve().is_dir():
-            return f"Error: {directory} is a symlink to {os.readlink(target)} which is not accessible (may be inside a Docker container)."
         if not target.is_dir():
             return f"Error: {directory} is not a directory."
-        entries = sorted(str(f.relative_to(SERVER_PATH)) for f in target.iterdir())
+        entries = sorted(str(Path(directory) / f.name) for f in target.iterdir())
         return "\n".join(entries[:MAX_RESULTS])
 
     @mcp.tool()
@@ -61,7 +45,7 @@ def register(mcp: MCPServer) -> None:
             config = json.loads(config_path.read_text())
             # Redact passwords/keys
             _redact(config)
-            return json.dumps(config, indent=2)
+            return scrub(json.dumps(config, indent=2))
         except json.JSONDecodeError as e:
             return f"Error parsing config: {e}"
 
@@ -119,7 +103,7 @@ def register(mcp: MCPServer) -> None:
 
         # Find the most recent matching log
         if "/" in log_type or log_type.endswith(".log"):
-            log_path = resolve_server(f"logs/{log_type}" if not log_type.startswith("logs/") else log_type)
+            log_path = resolve_under(logs_dir, log_type.removeprefix("logs/"))
         else:
             matching = sorted(
                 logs_dir.glob(f"{log_type}_*.log"),
@@ -132,9 +116,11 @@ def register(mcp: MCPServer) -> None:
 
         if not log_path.is_file():
             return "Error: log file not found."
+        if _is_not_a_log(log_path):
+            return f"Error: {REFUSED}."
 
         # Read last N lines
-        content = log_path.read_text(errors="replace")
+        content = scrub(log_path.read_text(errors="replace"))
         all_lines = content.split("\n")
         tail = all_lines[-lines:]
         return f"[{log_path.name}] last {len(tail)} lines:\n" + "\n".join(tail)
@@ -152,8 +138,10 @@ def register(mcp: MCPServer) -> None:
         result = [f"Found {len(files)} crash log(s):"]
         for f in files[:5]:
             result.append(f"\n--- {f.name} ---")
-            content = f.read_text(errors="replace")
-            result.append(content[:2000])
+            if _is_not_a_log(f):
+                result.append(f"Error: {REFUSED}.")
+                continue
+            result.append(scrub(f.read_text(errors="replace"))[:2000])
         return "\n".join(result)
 
     @mcp.tool()
@@ -275,14 +263,24 @@ def register_write(mcp: MCPServer) -> None:
             conn.close()
 
 
+def _is_not_a_log(path: Path) -> bool:
+    """A link out of the log folder, or a config file under a log's name. Real logs are scrubbed, not refused."""
+    real = path.resolve()
+    if not real.is_relative_to((SERVER_PATH / "logs").resolve()):
+        return True
+    with real.open(errors="replace") as log:
+        looks_like_config = log.read(200).replace("\x00", "").lstrip("\ufeff\ufffd \t\r\n")[:1] == "{"
+    return secret_name(real) or (looks_like_config and holds_secrets(real))
+
+
 def _redact(obj, depth=0):
     """Recursively redact password/key fields."""
     if depth > 10:
         return
     if isinstance(obj, dict):
         for key in obj:
-            if any(s in key.lower() for s in ("password", "key", "secret", "token")):
-                obj[key] = "***REDACTED***"
+            if is_secret_key(key) and not isinstance(obj[key], (dict, list)):
+                obj[key] = REDACTED
             else:
                 _redact(obj[key], depth + 1)
     elif isinstance(obj, list):

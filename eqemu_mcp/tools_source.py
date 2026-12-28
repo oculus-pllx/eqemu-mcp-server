@@ -1,5 +1,7 @@
 """Tools for exploring the EQEmu C++ source code."""
 
+from pathlib import Path
+
 from mcp.server import MCPServer
 
 from .config import MAX_RESULTS, SOURCE_PATH
@@ -43,8 +45,11 @@ def register(mcp: MCPServer) -> None:
         target = resolve_source(directory) if directory else SOURCE_PATH
         if not target.is_dir():
             return f"Error: {directory} is not a directory."
+        if ".." in Path(pattern).parts:
+            return "Error: '..' is not allowed in a pattern."
         if pattern:
-            files = sorted(str(f.relative_to(SOURCE_PATH)) for f in target.glob(pattern) if f.is_file())
+            found = sorted(str(f.relative_to(target)) for f in target.glob(pattern) if f.is_file())
         else:
-            files = sorted(str(f.relative_to(SOURCE_PATH)) for f in target.iterdir())
+            found = sorted(f.name for f in target.iterdir())
+        files = [str(Path(directory) / name) for name in found]
         return "\n".join(files[:MAX_RESULTS]) if files else "No files found."

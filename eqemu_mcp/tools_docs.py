@@ -8,10 +8,11 @@ import subprocess
 from pathlib import Path
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from .annotations import READ_ONLY_OPEN_WORLD
-from .config import DOCS_PATH, DOCS_REPO_URL, DOCS_SITE_URL, MAX_RESULTS
-from .helpers import rg_bin
+from .config import DOCS_PATH, DOCS_REPO_URL, DOCS_SITE_URL
+from .helpers import NO_MATCHES, resolve_under, ripgrep_search, safe_read
 
 
 def _get_docs_root() -> Path:
@@ -37,7 +38,7 @@ def _get_docs_root() -> Path:
     if not clone_target.exists():
         try:
             subprocess.run(
-                ["git", "clone", "--depth", "1", DOCS_REPO_URL, str(clone_target)],
+                ["git", "clone", "--depth", "1", "--", DOCS_REPO_URL, str(clone_target)],
                 capture_output=True, timeout=120,
             )
         except Exception:
@@ -52,6 +53,13 @@ def _docs_url(rel_path: str) -> str:
     """Convert a relative doc file path to a docs.eqemu.io URL."""
     url_path = rel_path.replace(".md", "").replace("/README", "")
     return f"{DOCS_SITE_URL}/{url_path}"
+
+
+def _plain_name(name: str) -> str:
+    """A name to look for inside a folder. '..' would make the lookup leave it."""
+    if ".." in Path(name).parts or Path(name).is_absolute():
+        raise ToolError("path traversal not allowed")
+    return name
 
 
 def register(mcp: MCPServer) -> None:
@@ -75,45 +83,15 @@ def register(mcp: MCPServer) -> None:
 
         search_path = docs_root
         if section:
-            section_path = docs_root / section
+            section_path = resolve_under(docs_root, section)
             if section_path.is_dir():
                 search_path = section_path
 
-        max_results = min(max_results, MAX_RESULTS)
-        cmd = [rg_bin(), "--no-heading", "--line-number", "--color=never",
-               "-g", "*.md", "-m", str(max_results), "-i",
-               query, str(search_path)]
-
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, timeout=30,
-                encoding="utf-8", errors="replace",
-            )
-        except FileNotFoundError:
-            cmd = ["grep", "-rn", "-i", "--include=*.md", query, str(search_path)]
-            result = subprocess.run(
-                cmd, capture_output=True, timeout=30,
-                encoding="utf-8", errors="replace",
-            )
-
-        output = result.stdout.strip()
-        if not output:
+        output = ripgrep_search(query, search_path, "*.md", max_results, ignore_case=True, base=docs_root)
+        if output == NO_MATCHES:
             return f"No documentation found for '{query}'."
 
-        base = str(docs_root) + "/"
-        lines = output.split("\n")[:max_results]
-        formatted = []
-        for line in lines:
-            clean = line.replace(base, "", 1)
-            # Add URL reference
-            parts = clean.split(":", 1)
-            if len(parts) >= 1:
-                file_path = parts[0].split(":")[0]
-                url = _docs_url(file_path)
-                formatted.append(f"{clean}\n  -> {url}")
-            else:
-                formatted.append(clean)
-
+        formatted = [f"{line}\n  -> {_docs_url(line.split(':', 1)[0])}" for line in output.split("\n")]
         return f"Found {len(formatted)} result(s):\n\n" + "\n".join(formatted)
 
     @mcp.tool(annotations=READ_ONLY_OPEN_WORLD)
@@ -134,19 +112,17 @@ def register(mcp: MCPServer) -> None:
         # Handle with or without .md extension
         if not path.endswith(".md"):
             # Try as-is first (directory with README), then with .md
-            readme = docs_root / path / "README.md"
+            readme = resolve_under(docs_root, f"{path}/README.md")
             if readme.is_file():
-                content = readme.read_text(errors="replace")
+                content = safe_read(readme)
                 return f"[{_docs_url(path)}]\n\n{content}"
             path = path + ".md"
 
-        filepath = (docs_root / path).resolve()
-        if not str(filepath).startswith(str(docs_root.resolve())):
-            return "Error: path traversal not allowed."
+        filepath = resolve_under(docs_root, path)
         if not filepath.is_file():
             return f"Error: doc page '{path}' not found. Use search_docs or list_doc_sections to find pages."
 
-        content = filepath.read_text(errors="replace")
+        content = safe_read(filepath)
         url = _docs_url(path)
         return f"[{url}]\n\n{content}"
 
@@ -191,7 +167,7 @@ def register(mcp: MCPServer) -> None:
             return "Error: schema docs not found."
 
         # Search for the table file across all schema subdirectories
-        matches = list(schema_dir.rglob(f"{table}.md"))
+        matches = list(schema_dir.rglob(f"{_plain_name(table)}.md"))
         if not matches:
             # Try fuzzy match
             all_schemas = list(schema_dir.rglob("*.md"))
@@ -202,8 +178,8 @@ def register(mcp: MCPServer) -> None:
             return f"No schema documentation found for '{table}'. Use list_schema_tables to see available tables."
 
         filepath = matches[0]
-        content = filepath.read_text(errors="replace")
-        rel = str(filepath.relative_to(docs_root))
+        content = safe_read(filepath)
+        rel = str(filepath.relative_to(docs_root.resolve()))
         url = _docs_url(rel)
         return f"[{url}]\n\n{content}"
 
@@ -257,32 +233,32 @@ def register(mcp: MCPServer) -> None:
             return "Error: quest-api docs not found."
 
         # Check methods/
-        methods_file = qa_dir / "methods" / f"{subject}.md"
+        methods_file = resolve_under(docs_root, f"quest-api/methods/{subject}.md")
         if methods_file.is_file():
-            content = methods_file.read_text(errors="replace")
-            rel = str(methods_file.relative_to(docs_root))
+            content = safe_read(methods_file)
+            rel = str(methods_file.relative_to(docs_root.resolve()))
             return f"[{_docs_url(rel)}]\n\n{content}"
 
         # Check events/
-        events_file = qa_dir / "events" / f"{subject}.md"
+        events_file = resolve_under(docs_root, f"quest-api/events/{subject}.md")
         if events_file.is_file():
-            content = events_file.read_text(errors="replace")
-            rel = str(events_file.relative_to(docs_root))
+            content = safe_read(events_file)
+            rel = str(events_file.relative_to(docs_root.resolve()))
             return f"[{_docs_url(rel)}]\n\n{content}"
 
         # Check with language prefix for events
         if language:
-            lang_file = qa_dir / "events" / f"{language}-{subject}.md"
+            lang_file = resolve_under(docs_root, f"quest-api/events/{language}-{subject}.md")
             if lang_file.is_file():
-                content = lang_file.read_text(errors="replace")
-                rel = str(lang_file.relative_to(docs_root))
+                content = safe_read(lang_file)
+                rel = str(lang_file.relative_to(docs_root.resolve()))
                 return f"[{_docs_url(rel)}]\n\n{content}"
 
         # Check top-level quest-api/
-        top_file = qa_dir / f"{subject}.md"
+        top_file = resolve_under(docs_root, f"quest-api/{subject}.md")
         if top_file.is_file():
-            content = top_file.read_text(errors="replace")
-            rel = str(top_file.relative_to(docs_root))
+            content = safe_read(top_file)
+            rel = str(top_file.relative_to(docs_root.resolve()))
             return f"[{_docs_url(rel)}]\n\n{content}"
 
         # List what's available
@@ -313,24 +289,24 @@ def register(mcp: MCPServer) -> None:
             return "Error: server docs not found."
 
         # Try direct path
-        filepath = server_dir / f"{topic}.md"
+        filepath = resolve_under(docs_root, f"server/{topic}.md")
         if filepath.is_file():
-            content = filepath.read_text(errors="replace")
-            rel = str(filepath.relative_to(docs_root))
+            content = safe_read(filepath)
+            rel = str(filepath.relative_to(docs_root.resolve()))
             return f"[{_docs_url(rel)}]\n\n{content}"
 
         # Try as directory with README
-        dir_path = server_dir / topic / "README.md"
+        dir_path = resolve_under(docs_root, f"server/{topic}/README.md")
         if dir_path.is_file():
-            content = dir_path.read_text(errors="replace")
+            content = safe_read(dir_path)
             return f"[{_docs_url(f'server/{topic}')}]\n\n{content}"
 
         # Search for the topic
-        matches = list(server_dir.rglob(f"*{topic}*.md"))
+        matches = list(server_dir.rglob(f"*{_plain_name(topic)}*.md"))
         if matches:
             filepath = matches[0]
-            content = filepath.read_text(errors="replace")
-            rel = str(filepath.relative_to(docs_root))
+            content = safe_read(filepath)
+            rel = str(filepath.relative_to(docs_root.resolve()))
             return f"[{_docs_url(rel)}]\n\n{content}"
 
         # List what's available

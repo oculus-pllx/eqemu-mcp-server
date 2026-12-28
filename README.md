@@ -410,7 +410,7 @@ If the MCP server is on the same machine as your AI client:
 
 | Mode | `EQEMU_ACCESS_MODE` | Tools | Use Case |
 |---|---|---|---|
-| **Read-Only** | `read` (default) | 50+ read-only | Safe for sharing — SQL restricted to SELECT, passwords redacted |
+| **Read-Only** | `read` (default) | 50+ read-only | SQL restricted to SELECT. Files that hold secrets are never returned |
 | **Read-Write** | `readwrite` | All 60+ | Server admins actively managing content |
 
 ```bash
@@ -422,6 +422,11 @@ EQEMU_ACCESS_MODE=readwrite  # full access
 ---
 
 ## Security
+
+Files that hold server secrets (`eqemu_config.json`, `login.json`, `.env`, private keys, and any file with a password,
+token or webhook in it) are never returned by a file or search tool, also not through links or `..`. Logs are shown with
+secrets blanked. `get_server_config` shows the configuration with its secrets blanked. This covers files only: what
+`run_query` can read is decided by the database user, so use a read-only user without access to account tables.
 
 By default, the MCP server accepts connections from anyone who can reach the port. Use one or both of these methods to restrict access.
 

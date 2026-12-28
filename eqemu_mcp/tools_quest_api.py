@@ -6,6 +6,7 @@ from pathlib import Path
 from mcp.server import MCPServer
 
 from .config import SOURCE_PATH
+from .helpers import resolve_source
 
 
 def _parse_lua_methods(filepath: Path) -> list[dict]:
@@ -86,7 +87,7 @@ def register(mcp: MCPServer) -> None:
             language: 'lua' or 'perl'.
             filter: Optional substring filter on method names.
         """
-        filepath = SOURCE_PATH / "zone" / f"{language}_{class_name}.cpp"
+        filepath = resolve_source(f"zone/{language}_{class_name}.cpp")
         if not filepath.is_file():
             return f"Error: {language}_{class_name}.cpp not found. Use list_quest_api_classes."
 
